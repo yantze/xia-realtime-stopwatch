@@ -1,5 +1,6 @@
 #include "device.hpp"
 
+#include <M5Unified.h>
 #include <cJSON.h>
 #include <esp_event.h>
 #include <esp_log.h>
@@ -41,6 +42,8 @@ Json readSettings(const char* name) {
     return Json(ok ? cJSON_Parse(data.data()) : nullptr, cJSON_Delete);
 }
 }  // namespace
+
+int batteryPercent() { return M5.Power.getBatteryLevel(); }
 
 bool Config::hasWifi() const {
     return !ssid.empty() && ssid.size() <= 32 &&

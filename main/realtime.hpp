@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <array>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -34,14 +35,24 @@ private:
         uint32_t queuedAt;
         UploadPacket samples;
     };
+    struct IncomingMessage {
+        std::string json;
+        uint32_t receivedAt;
+    };
     struct Turn {
         std::string input;
         std::string output;
         bool complete = false;
     };
+    struct ToolCall {
+        std::string id;
+        std::string name;
+        std::optional<std::string> arguments;
+    };
     struct Downlink {
         uint32_t lastAt = 0;
         uint32_t maxGap = 0;
+        uint32_t maxQueueDelay = 0;
         size_t samples = 0;
         unsigned chunks = 0;
         PlaybackMetrics initial{};
@@ -54,11 +65,12 @@ private:
     void connect();
     void disconnect();
     void handle(Gesture input);
-    void process(cJSON* event);
+    void process(cJSON* event, uint32_t receivedAt);
     void configure();
     void restoreHistory();
     void flushPcm(bool final);
     void flushRealtimePcm();
+    bool audioSocketWritable(uint32_t now);
     void resetRealtimeUpload();
     bool appendAudio(const int16_t* samples, size_t count, bool allowBusy);
     void interrupt(bool cancelServer);
@@ -86,6 +98,8 @@ private:
     QueueHandle_t gestures_ = nullptr;
     QueueHandle_t messages_ = nullptr;
     esp_websocket_client_handle_t socket_ = nullptr;
+    esp_transport_handle_t tls_ = nullptr;
+    esp_transport_handle_t websocketTransport_ = nullptr;
     std::atomic_bool socketFailed_{false};
     std::atomic_bool authRejected_{false};
     std::atomic_bool setup_{false};
@@ -110,7 +124,7 @@ private:
     std::string responseInputId_;
     std::string playbackId_;
     std::unordered_map<std::string, Turn> turns_;
-    std::vector<std::pair<std::string, std::string>> toolResults_;
+    std::vector<ToolCall> toolCalls_;
 };
 
 }  // namespace xia

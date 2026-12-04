@@ -41,6 +41,8 @@ struct PlaybackMetrics {
 
 class Audio {
 public:
+    static constexpr unsigned maxVolume = 100;
+
     bool start();
     void capture(bool enabled);
     void clearCapture() { microphone_.clear(); }
@@ -51,6 +53,9 @@ public:
     void finishPlayback() { playbackFinished_.store(true); }
     void stopPlayback();
     bool playing() const;
+    bool speakerActive() const;
+    unsigned volume() const { return volume_.load(std::memory_order_relaxed); }
+    void setVolume(unsigned level) { volume_.store(level, std::memory_order_relaxed); }
     size_t bufferedPlayback() const { return speaker_.size(); }
     PlaybackMetrics playbackMetrics() const {
         return {underruns_.load(), readTimeouts_.load(), writeTimeouts_.load(),
@@ -71,7 +76,7 @@ private:
     std::atomic_bool captureOverflow_{false};
     std::atomic_uint32_t playbackGeneration_{0};
     std::atomic_bool playbackFinished_{true};
-    std::atomic_uint32_t lastEnqueueMs_{0};
+    std::atomic_uint volume_{maxVolume};
     std::atomic_uint underruns_{0};
     std::atomic_uint readTimeouts_{0};
     std::atomic_uint writeTimeouts_{0};

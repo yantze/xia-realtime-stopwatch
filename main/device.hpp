@@ -18,6 +18,7 @@ struct Config {
 bool initStorage();
 Config loadConfig();
 bool saveConfig(const Config& config);
+int batteryPercent();
 
 class Network {
 public:

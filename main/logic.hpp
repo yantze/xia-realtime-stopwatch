@@ -60,31 +60,24 @@ private:
 
 class PlayoutBuffer {
 public:
-    static constexpr size_t startSamples = 16000 * 1200 / 1000;
-    static constexpr size_t restartSamples = 16000 * 1600 / 1000;
+    static constexpr size_t targetSamples = 16000 * 1300 / 1000;
 
     size_t next(size_t available, size_t frameSamples, bool draining) {
-        if (!primed_) {
-            const size_t target = rebuffering_ ? restartSamples : startSamples;
-            if (available < target && !draining) return 0;
-            primed_ = available != 0;
-        }
+        if (!primed_ && available < targetSamples && !draining) return 0;
         if (!draining && available < frameSamples) {
             ++underruns_;
-            rebuffering_ = true;
-            primed_ = false;
+            reset();
             return 0;
         }
-        if (!available) reset();
+        primed_ = available != 0;
         return available < frameSamples ? available : frameSamples;
     }
 
-    void reset() { primed_ = rebuffering_ = false; }
+    void reset() { primed_ = false; }
     unsigned underruns() const { return underruns_; }
 
 private:
     bool primed_ = false;
-    bool rebuffering_ = false;
     unsigned underruns_ = 0;
 };
 

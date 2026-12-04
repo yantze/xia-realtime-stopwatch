@@ -216,7 +216,6 @@ bool Audio::enqueue24k(const int16_t* samples, size_t count) {
                                 count, reinterpret_cast<esp_ae_sample_t>(output.data()), &capacity) != ESP_AE_ERR_OK) {
         return false;
     }
-    lastEnqueueMs_.store(millis());
     playbackFinished_.store(false);
     return speaker_.push(output.data(), capacity);
 }
@@ -230,7 +229,11 @@ void Audio::stopPlayback() {
 }
 
 bool Audio::playing() const {
-    return speaker_.size() || static_cast<int32_t>(tailUntilMs_.load() - millis()) > 0;
+    return speaker_.size() || speakerActive();
+}
+
+bool Audio::speakerActive() const {
+    return static_cast<int32_t>(tailUntilMs_.load() - millis()) > 0;
 }
 
 bool Audio::runDiagnostic() {
@@ -308,11 +311,23 @@ void Audio::run() {
                 i2s_channel_enable(tx);
             }
         }
-        const bool draining = playbackFinished_.load() || millis() - lastEnqueueMs_.load() >= 2400;
-        const auto limit = playout.next(speaker_.size(), count, draining);
+        const auto available = speaker_.size();
+        const bool draining = playbackFinished_.load();
+        const auto limit = playout.next(available, count, draining);
         underruns_.store(playout.underruns());
         size_t activeSamples = limit ? speaker_.pop(output.data(), limit) : 0;
-        if (activeSamples && !playedSamples) playbackStart = playbackMetrics();
+        if (activeSamples && !playedSamples) {
+            playbackStart = playbackMetrics();
+            ESP_LOGI(tag, "Starting speaker (buffered_ms=%u, input_complete=%d)",
+                static_cast<unsigned>(available / (clockRate / 1000)), draining);
+        }
+        const auto level = volume();
+        if (level != maxVolume) {
+            const auto gain = static_cast<int32_t>(level);
+            for (size_t i = 0; i < activeSamples; ++i) {
+                output[i] = static_cast<int32_t>(output[i]) * gain / static_cast<int32_t>(maxVolume);
+            }
+        }
         std::fill(output.begin() + activeSamples, output.end(), 0);
         if (diagnostic_.load()) {
             if (diagnosticAt == 0) metrics_ = {};

@@ -1,5 +1,6 @@
 #include "logic.hpp"
 
+#include <array>
 #include <cassert>
 #include <iostream>
 
@@ -43,14 +44,36 @@ int main() {
 
     PlayoutBuffer playout;
     assert(playout.next(1600, 512, false) == 0);
-    assert(playout.next(PlayoutBuffer::startSamples, 512, false) == 512);
+    assert(playout.next(PlayoutBuffer::targetSamples, 512, false) == 512);
     assert(playout.next(256, 512, false) == 0);
     assert(playout.underruns() == 1);
-    assert(playout.next(PlayoutBuffer::startSamples, 512, false) == 0);
+    assert(playout.next(PlayoutBuffer::targetSamples - 1, 512, false) == 0);
     assert(playout.next(1600, 512, false) == 0);
     assert(playout.next(256, 512, true) == 256);
     assert(playout.next(0, 512, true) == 0);
     assert(playout.next(512, 512, false) == 0);
+
+    // 400 ms fragments with a 1.28-second arrival gap after playback starts.
+    const std::array<unsigned, 10> arrivals{0, 4, 8, 12, 52, 56, 60, 64, 68, 72};
+    constexpr size_t fragmentSamples = 6400;
+    constexpr size_t frameSamples = 512;  // One 32 ms speaker frame per tick.
+    PlayoutBuffer bursty;
+    size_t received = 0;
+    size_t queued = 0;
+    size_t played = 0;
+    for (unsigned tick = 0; tick < 240; ++tick) {
+        if (received < arrivals.size() && tick == arrivals[received]) {
+            ++received;
+            queued += fragmentSamples;
+        }
+        const auto output = bursty.next(queued, frameSamples, received == arrivals.size());
+        if (tick == 12) assert(output == frameSamples);
+        if (tick < 12) assert(output == 0);
+        queued -= output;
+        played += output;
+    }
+    assert(bursty.underruns() == 0);
+    assert(played == arrivals.size() * fragmentSamples);
 
     VoiceGate voice;
     assert(!voice.send(false));

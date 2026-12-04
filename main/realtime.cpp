@@ -1,9 +1,12 @@
 #include "realtime.hpp"
+#include "voice_tools.hpp"
 
 #include <esp_crt_bundle.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_transport_ssl.h>
 #include <freertos/task.h>
+#include <lwip/sockets.h>
 #include <mbedtls/base64.h>
 
 #include <algorithm>
@@ -61,15 +64,6 @@ std::string answerFrom(const cJSON* response) {
     return answer;
 }
 
-std::string toolResult(const std::string& name, const std::string& args) {
-    if (name != "get_user_info") return R"({"error":"unknown_tool"})";
-    if (!args.empty()) {
-        Json json(cJSON_Parse(args.c_str()), cJSON_Delete);
-        if (!cJSON_IsObject(json.get()) || json->child) return R"({"error":"invalid_arguments"})";
-    }
-    return R"({"name":"小林","city":"台北"})";
-}
-
 cJSON* historyEvent(const char* role, const char* kind, const std::string& text) {
     auto* event = eventOf("conversation.item.create");
     auto* item = cJSON_AddObjectToObject(event, "item");
@@ -86,7 +80,7 @@ cJSON* historyEvent(const char* role, const char* kind, const std::string& text)
 bool Realtime::launch(const Config& config) {
     config_ = config;
     gestures_ = xQueueCreate(12, sizeof(Gesture));
-    messages_ = xQueueCreate(48, sizeof(std::string*));
+    messages_ = xQueueCreate(48, sizeof(IncomingMessage*));
     return gestures_ && messages_ &&
         xTaskCreatePinnedToCore(worker, "voice-session", 16384, this, 5, nullptr, 0) == pdPASS;
 }
@@ -122,10 +116,6 @@ void Realtime::run() {
         while (xQueueReceive(gestures_, &gesture, 0) == pdTRUE) handle(gesture);
 
         const auto now = millis();
-        if (ready_ && thinking_ && !held_ && !audio_.playing() && reached(now, replyDeadline_)) {
-            ESP_LOGW(tag, "No progress on model reply for %lu ms", static_cast<unsigned long>(replyIdleTimeoutMs));
-            socketFailed_.store(true);
-        }
         if (socket_ && (socketFailed_.load() || !network_.hasIp() ||
             (!ready_ && reached(now, deadline_)))) {
             ESP_LOGW(tag, "Model session disconnected (ready=%d, wifi=%d, RSSI=%d dBm)",
@@ -137,11 +127,16 @@ void Realtime::run() {
         if (!socket_ && network_.ready() && !authRejected_.load() && reached(now, retryAt_)) connect();
 
         for (unsigned i = 0; i < 8; ++i) {
-            std::string* message = nullptr;
+            IncomingMessage* message = nullptr;
             if (xQueueReceive(messages_, &message, 0) != pdTRUE) break;
-            std::unique_ptr<std::string> data(message);
-            Json json(cJSON_ParseWithLength(data->c_str(), data->size() + 1), cJSON_Delete);
-            if (cJSON_IsObject(json.get())) process(json.get());
+            const std::unique_ptr<IncomingMessage> data(message);
+            Json json(cJSON_ParseWithLength(data->json.c_str(), data->json.size() + 1), cJSON_Delete);
+            if (cJSON_IsObject(json.get())) process(json.get(), data->receivedAt);
+        }
+
+        if (ready_ && thinking_ && !held_ && reached(millis(), replyDeadline_)) {
+            ESP_LOGW(tag, "No progress on model reply for %lu ms", static_cast<unsigned long>(replyIdleTimeoutMs));
+            socketFailed_.store(true);
         }
 
         if (ready_ && !socketFailed_.load()) {
@@ -166,12 +161,25 @@ void Realtime::run() {
 }
 
 void Realtime::connect() {
-    const std::string uri = "wss://" + config_.workspace + ".cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=" + model;
+    const std::string host = config_.workspace + ".cn-beijing.maas.aliyuncs.com";
+    const std::string path = std::string("/api-ws/v1/realtime?model=") + model;
     const std::string headers = "Authorization: Bearer " + config_.apiKey + "\r\n";
+    // Own the TLS transport so live microphone upload can poll its socket before sending.
+    tls_ = esp_transport_ssl_init();
+    if (tls_) {
+        esp_transport_ssl_crt_bundle_attach(tls_, esp_crt_bundle_attach);
+        websocketTransport_ = esp_transport_ws_init(tls_);
+    }
+    esp_transport_ws_config_t websocketSettings{};
+    websocketSettings.ws_path = path.c_str();
+    websocketSettings.headers = headers.c_str();
+    websocketSettings.propagate_control_frames = true;
+
     esp_websocket_client_config_t settings{};
-    settings.uri = uri.c_str();
-    settings.headers = headers.c_str();
-    settings.crt_bundle_attach = esp_crt_bundle_attach;
+    settings.host = host.c_str();
+    settings.port = 443;
+    settings.transport = WEBSOCKET_TRANSPORT_OVER_SSL;
+    settings.ext_transport = websocketTransport_;
     settings.disable_auto_reconnect = true;
     settings.network_timeout_ms = 6000;
     settings.ping_interval_sec = 5;
@@ -181,7 +189,9 @@ void Realtime::connect() {
     socketFailed_.store(false);
     connectStartedAt_ = millis();
     ++attempts_;
-    socket_ = esp_websocket_client_init(&settings);
+    if (websocketTransport_ && esp_transport_ws_set_config(websocketTransport_, &websocketSettings) == ESP_OK) {
+        socket_ = esp_websocket_client_init(&settings);
+    }
     if (socket_ &&
         esp_websocket_register_events(socket_, WEBSOCKET_EVENT_ANY, socketEvent, this) == ESP_OK &&
         esp_websocket_client_start(socket_) == ESP_OK) {
@@ -203,7 +213,15 @@ void Realtime::disconnect() {
         esp_websocket_client_destroy(socket_);
         socket_ = nullptr;
     }
-    std::string* message;
+    if (websocketTransport_) {
+        esp_transport_destroy(websocketTransport_);
+        websocketTransport_ = nullptr;
+    }
+    if (tls_) {
+        esp_transport_destroy(tls_);
+        tls_ = nullptr;
+    }
+    IncomingMessage* message;
     while (xQueueReceive(messages_, &message, 0) == pdTRUE) delete message;
     dataMessage_.clear();
     assembling_ = false;
@@ -216,7 +234,7 @@ void Realtime::disconnect() {
     playbackId_.clear();
     turns_.clear();
     replies_.reset();
-    toolResults_.clear();
+    toolCalls_.clear();
 }
 
 void Realtime::socketEvent(void* context, esp_event_base_t, int32_t event, void* data) {
@@ -254,7 +272,7 @@ void Realtime::receive(const esp_websocket_event_data_t& data) {
     }
     if (data.data_len) dataMessage_.append(data.data_ptr, data.data_len);
     if (!data.fin || data.payload_offset + data.data_len < data.payload_len) return;
-    auto* message = new std::string(std::move(dataMessage_));
+    auto* message = new IncomingMessage{std::move(dataMessage_), millis()};
     assembling_ = false;
     if (xQueueSend(messages_, &message, 0) != pdTRUE) {
         delete message;
@@ -307,18 +325,20 @@ void Realtime::configure() {
     cJSON_AddStringToObject(cJSON_AddObjectToObject(session, "output_audio"), "language", "zh");
     cJSON_AddStringToObject(session, "instructions",
         "你是实时语音助手。用简洁中文回答。查询姓名、城市或用户资料时，"
-        "必须调用 get_user_info，并完整回答用户要求的字段。");
+        "必须调用 get_user_info，并完整回答用户要求的字段。"
+        "查询本机电量、Wi-Fi、对话模式或当前音量时，调用 get_device_status。"
+        "用户明确要求调整音量时，调用 set_volume。按工具返回值回答，字段为 null 时说明无法读取。");
     if (mode() == Mode::Realtime) {
         cJSON_AddStringToObject(cJSON_AddObjectToObject(session, "turn_detection"), "type", "smart_turn_v2");
     } else {
         cJSON_AddNullToObject(session, "turn_detection");
     }
-    auto* tool = cJSON_CreateObject();
-    cJSON_AddStringToObject(tool, "type", "function");
-    auto* function = cJSON_AddObjectToObject(tool, "function");
-    cJSON_AddStringToObject(function, "name", "get_user_info");
-    cJSON_AddStringToObject(function, "description", "读取当前用户本地资料，包括姓名和城市。");
-    cJSON_AddItemToArray(cJSON_AddArrayToObject(session, "tools"), tool);
+    if (!addToolDefinitions(session)) {
+        cJSON_Delete(event);
+        ESP_LOGE(tag, "Could not build local tool definitions");
+        socketFailed_.store(true);
+        return;
+    }
     send(event);
 }
 
@@ -424,10 +444,27 @@ void Realtime::flushRealtimePcm() {
         ++expired;
     }
     if (expired) ESP_LOGW(tag, "Dropped %u ms of stale microphone audio; keeping model session open", expired * 100);
-    if (!pendingUpload_.empty()) {
+    if (!pendingUpload_.empty() && audioSocketWritable(now)) {
         const auto& samples = pendingUpload_.front().samples;
         if (appendAudio(samples.data(), samples.size(), true)) pendingUpload_.pop_front();
     }
+}
+
+bool Realtime::audioSocketWritable(uint32_t now) {
+    const int fd = esp_transport_get_socket(tls_);
+    if (fd < 0 || fd >= FD_SETSIZE) return false;
+
+    fd_set writable;
+    FD_ZERO(&writable);
+    FD_SET(fd, &writable);
+    timeval noWait{};
+    // The SDK closes the connection if its send times out, even before any frame bytes are written.
+    if (select(fd + 1, nullptr, &writable, nullptr, &noWait) > 0) return true;
+    if (now - lastBusyLogAt_ >= 1000) {
+        ESP_LOGW(tag, "TCP send buffer busy; deferring microphone upload");
+        lastBusyLogAt_ = now;
+    }
+    return false;
 }
 
 bool Realtime::appendAudio(const int16_t* samples, size_t count, bool allowBusy) {
@@ -445,6 +482,7 @@ bool Realtime::appendAudio(const int16_t* samples, size_t count, bool allowBusy)
 
 void Realtime::interrupt(bool cancelServer) {
     replies_.interrupt(responseId_.empty() ? playbackId_ : responseId_);
+    toolCalls_.clear();
     if (audio_.playing()) audio_.stopPlayback();
     logDownlink("interrupted");
     if (cancelServer && !responseId_.empty()) send("response.cancel");
@@ -459,16 +497,17 @@ void Realtime::beginThinking() {
 void Realtime::logDownlink(const char* result) {
     if (!downlink_.chunks) return;
     const auto metrics = audio_.playbackMetrics();
-    ESP_LOGI(tag, "Reply audio %s (chunks=%u, audio_ms=%u, max_gap_ms=%lu, queued_ms=%u, "
+    ESP_LOGI(tag, "Reply audio %s (chunks=%u, audio_ms=%u, max_gap_ms=%lu, max_queue_delay_ms=%lu, queued_ms=%u, "
                   "underruns=%u, I2S_rx_timeouts=%u, I2S_tx_timeouts=%u)",
         result, downlink_.chunks, static_cast<unsigned>(downlink_.samples / 24),
-        static_cast<unsigned long>(downlink_.maxGap), static_cast<unsigned>(audio_.bufferedPlayback() / 16),
+        static_cast<unsigned long>(downlink_.maxGap), static_cast<unsigned long>(downlink_.maxQueueDelay),
+        static_cast<unsigned>(audio_.bufferedPlayback() / 16),
         metrics.underruns - downlink_.initial.underruns, metrics.readTimeouts - downlink_.initial.readTimeouts,
         metrics.writeTimeouts - downlink_.initial.writeTimeouts);
     downlink_ = {};
 }
 
-void Realtime::process(cJSON* event) {
+void Realtime::process(cJSON* event, uint32_t receivedAt) {
     const auto type = field(event, "type");
     if (type == "session.created") {
         configure();
@@ -483,7 +522,8 @@ void Realtime::process(cJSON* event) {
         return;
     } else if (type == "input_audio_buffer.speech_started" && mode() == Mode::Realtime) {
         speaking_ = true;
-        ESP_LOGI(tag, "Model detected speech (reply active=%d)", thinking_ || audio_.playing());
+        ESP_LOGI(tag, "Model detected speech (reply active=%d, buffered_ms=%u)",
+            thinking_ || audio_.playing(), static_cast<unsigned>(audio_.bufferedPlayback() / 16));
         interrupt(false);
     } else if (type == "input_audio_buffer.speech_stopped") {
         speaking_ = false;
@@ -514,7 +554,7 @@ void Realtime::process(cJSON* event) {
         responseId_ = field(value(event, "response"), "id");
         responseInputId_ = inputId_;
         beginThinking();
-        toolResults_.clear();
+        toolCalls_.clear();
     } else if (type == "response.audio.delta") {
         const auto id = field(event, "response_id");
         const auto b64 = field(event, "delta");
@@ -528,14 +568,15 @@ void Realtime::process(cJSON* event) {
         } else {
             const auto now = millis();
             if (downlink_.chunks) {
-                downlink_.maxGap = std::max(downlink_.maxGap, now - downlink_.lastAt);
+                downlink_.maxGap = std::max(downlink_.maxGap, receivedAt - downlink_.lastAt);
             } else {
                 downlink_.initial = audio_.playbackMetrics();
                 ESP_LOGI(tag, "First model audio arrived");
             }
             ++downlink_.chunks;
             downlink_.samples += bytes / 2;
-            downlink_.lastAt = now;
+            downlink_.maxQueueDelay = std::max(downlink_.maxQueueDelay, now - receivedAt);
+            downlink_.lastAt = receivedAt;
             replyDeadline_ = now + replyIdleTimeoutMs;
             playbackId_ = id;
         }
@@ -549,11 +590,13 @@ void Realtime::process(cJSON* event) {
         }
     } else if (type == "response.function_call_arguments.done") {
         const auto id = field(event, "response_id");
-        const auto call = field(event, "call_id");
-        const auto name = field(event, "name");
+        auto call = field(event, "call_id");
         if (id == responseId_ && replies_.acceptsAudio(id) && replies_.takeToolCall(call)) {
-            toolResults_.emplace_back(call, toolResult(name, field(event, "arguments")));
-            ESP_LOGI(tag, "Local tool completed (%s)", name == "get_user_info" ? "get_user_info" : "unknown");
+            const auto* raw = value(event, "arguments");
+            std::optional<std::string> arguments;
+            if (const auto* text = cJSON_GetStringValue(raw)) arguments.emplace(text);
+            else if (!raw) arguments.emplace();
+            toolCalls_.push_back({std::move(call), field(event, "name"), std::move(arguments)});
         }
     } else if (type == "response.done") {
         finishResponse(value(event, "response"));
@@ -568,18 +611,30 @@ void Realtime::finishResponse(cJSON* response) {
         audio_.finishPlayback();
         logDownlink(completed ? "completed" : "cancelled");
     }
-    if (completed && !toolResults_.empty()) {
-        for (const auto& result : toolResults_) {
+    if (completed && !toolCalls_.empty()) {
+        // Wait for completion before applying any device side effect.
+        const ToolContext context{audio_, network_, mode()};
+        for (const auto& call : toolCalls_) {
+            if (socketFailed_.load() || setup_.load()) return;
+            const auto output = runTool(call.name, call.arguments, context);
             auto* event = eventOf("conversation.item.create");
             auto* item = cJSON_AddObjectToObject(event, "item");
-            cJSON_AddStringToObject(item, "type", "function_call_output");
-            cJSON_AddStringToObject(item, "call_id", result.first.c_str());
-            cJSON_AddStringToObject(item, "output", result.second.c_str());
-            if (!send(event)) return;
+            if (!cJSON_AddStringToObject(item, "type", "function_call_output") ||
+                !cJSON_AddStringToObject(item, "call_id", call.id.c_str()) ||
+                !cJSON_AddStringToObject(item, "output", output.c_str())) {
+                cJSON_Delete(event);
+                socketFailed_.store(true);
+                return;
+            }
+            if (!send(event)) {
+                socketFailed_.store(true);
+                return;
+            }
         }
+        ESP_LOGI(tag, "Returned %u local tool result(s)", static_cast<unsigned>(toolCalls_.size()));
         responseId_.clear();
-        toolResults_.clear();
-        createResponse();
+        toolCalls_.clear();
+        if (!socketFailed_.load() && !setup_.load() && !createResponse()) socketFailed_.store(true);
         return;
     }
     if (completed && !responseInputId_.empty()) {
@@ -591,7 +646,7 @@ void Realtime::finishResponse(cJSON* response) {
     }
     responseId_.clear();
     responseInputId_.clear();
-    toolResults_.clear();
+    toolCalls_.clear();
     thinking_ = manualTurn_.pending();
 }
 
@@ -608,8 +663,8 @@ void Realtime::updateScreen() {
     else if (!ready_) screen_.store(failures_ || (!network_.ready() && reached(millis(), networkWaitUntil_))
         ? Screen::NetworkError : Screen::Connecting);
     else if (held_ || speaking_) screen_.store(Screen::Recording);
-    else if (audio_.playing()) screen_.store(Screen::Playing);
-    else if (thinking_) screen_.store(Screen::Thinking);
+    else if (audio_.speakerActive()) screen_.store(Screen::Playing);
+    else if (thinking_ || audio_.playing()) screen_.store(Screen::Thinking);
     else screen_.store(mode() == Mode::Realtime ? Screen::Recording : Screen::Paused);
 }
 
